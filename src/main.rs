@@ -1,0 +1,603 @@
+//! Solar System Explorer, built with Ripplet on GPUI.
+//!
+//! `cargo run -p solar-explorer --release`
+//!
+//! Drag to orbit the camera, scroll to zoom, click a planet to fly to it.
+
+mod data;
+mod globe;
+mod math;
+mod scene;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent, canvas};
+use ripplet::prelude::*;
+
+use data::{BODIES, SUN};
+use globe::Textures;
+use gpui::Div;
+use scene::Scene;
+
+/// App-wide state, shared through context.
+#[derive(Clone, Copy)]
+struct Explorer {
+    selected: Signal<Option<usize>>,
+    /// Simulated Earth days per real second.
+    speed: Signal<f32>,
+    fact: Signal<usize>,
+    /// Elapsed simulated days, sampled a few times a second for the clock.
+    days: Signal<f64>,
+    /// Body, latitude and longitude under the cursor.
+    readout: Signal<Option<(usize, f32, f32)>>,
+    textures_ready: Signal<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// Visual language: an observatory atlas. Ink, warm paper-white type, one
+// amber accent, hairlines instead of boxes, serif names, mono figures.
+// ---------------------------------------------------------------------------
+
+const SERIF: &str = "Instrument Serif";
+const MONO: &str = "IBM Plex Mono";
+
+fn ink() -> Hsla {
+    hsla(228. / 360., 0.35, 0.025, 1.)
+}
+fn paper() -> Hsla {
+    hsla(38. / 360., 0.30, 0.91, 1.)
+}
+fn dim() -> Hsla {
+    hsla(36. / 360., 0.07, 0.60, 1.)
+}
+fn faint() -> Hsla {
+    hsla(36. / 360., 0.07, 0.60, 0.35)
+}
+fn hairline() -> Hsla {
+    hsla(38. / 360., 0.30, 0.91, 0.14)
+}
+fn amber() -> Hsla {
+    hsla(38. / 360., 0.78, 0.63, 1.)
+}
+
+/// Small uppercase monospace label.
+fn caps(text: impl Into<SharedString>) -> Div {
+    div().font_family(MONO).text_size(px(10.5)).text_color(dim()).child(text.into())
+}
+
+const SPEEDS: [(f32, &str); 5] =
+    [(0.0, "Pause"), (1.0, "1 d/s"), (10.0, "10 d/s"), (60.0, "2 mo/s"), (365.0, "1 yr/s")];
+
+fn main() {
+    App::new("Solar System")
+        .app_id("dev.ripplet.SolarExplorer")
+        .size(1360., 840.)
+        .font(include_bytes!("../assets/fonts/InstrumentSerif-Regular.ttf"))
+        .font(include_bytes!("../assets/fonts/InstrumentSerif-Italic.ttf"))
+        .font(include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"))
+        .font(include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf"))
+        .run(|| {
+            // `--focus saturn` starts at a body (handy for demos).
+            let initial = std::env::args()
+                .skip_while(|a| a != "--focus")
+                .nth(1)
+                .and_then(|name| BODIES.iter().position(|b| b.name.eq_ignore_ascii_case(&name)));
+            let state = Explorer {
+                selected: signal(initial),
+                speed: signal(10.0),
+                fact: signal(0),
+                days: signal(0.0),
+                readout: signal(None),
+                textures_ready: signal(false),
+            };
+            provide_context(state);
+            // A new body starts at its first note.
+            watch(move || state.selected.get(), move |_, _| state.fact.set(0), false);
+
+            root()
+        });
+}
+
+fn root() -> Component {
+    component(|| {
+        let state = expect_context::<Explorer>();
+        let last_speed = signal(10.0f32);
+        shortcut("escape", move |_, _| state.selected.set(None));
+        shortcut("right", move |_, _| {
+            state.selected.update(|s| *s = Some(s.map_or(0, |i| (i + 1) % BODIES.len())))
+        });
+        shortcut("left", move |_, _| {
+            state
+                .selected
+                .update(|s| *s = Some(s.map_or(BODIES.len() - 1, |i| (i + BODIES.len() - 1) % BODIES.len())))
+        });
+        shortcut("space", move |_, _| {
+            let speed = state.speed.get_untracked();
+            if speed > 0.0 {
+                last_speed.set(speed);
+                state.speed.set(0.0);
+            } else {
+                state.speed.set(last_speed.get_untracked());
+            }
+        });
+        move |_, _| {
+            div()
+                .size_full()
+                .relative()
+                .bg(ink())
+                .text_color(paper())
+                .child(viewport())
+                // Overlays are cached: the scene repaints every frame, they don't.
+                .child(
+                    sidebar().cached(
+                        StyleRefinement::default()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(scene::SIDEBAR_WIDTH)),
+                    ),
+                )
+                .child(
+                    clock().cached(
+                        StyleRefinement::default().absolute().top_0().right_0().w(px(560.)).h(px(96.)),
+                    ),
+                )
+                .child(
+                    rail().cached(
+                        StyleRefinement::default().absolute().left_0().right_0().bottom_0().h(px(112.)),
+                    ),
+                )
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 3D viewport
+// ---------------------------------------------------------------------------
+
+fn viewport() -> Component {
+    component_with(|_, cx| {
+        let state = expect_context::<Explorer>();
+        let scene = Rc::new(RefCell::new(Scene::new()));
+        scene.borrow_mut().reduce_motion = cx.reduce_motion();
+        {
+            let scene = scene.clone();
+            watch(move || state.selected.get(), move |selected, _| scene.borrow_mut().focus(*selected), true);
+        }
+        // Decode the 2k textures off the UI thread, then switch from flat
+        // shading to photoreal.
+        let textures =
+            resource(|| (), |_| async { spawn_background(async { Textures::load().map(Arc::new) }).await });
+        {
+            let scene = scene.clone();
+            effect(move || {
+                if let Some(t) = textures.get() {
+                    scene.borrow_mut().textures = Some(t);
+                    state.textures_ready.set(true);
+                }
+            });
+        }
+        // Sample the simulation clock for the (cached) clock overlay.
+        {
+            let scene = scene.clone();
+            let task = spawn_local(async move {
+                loop {
+                    sleep(std::time::Duration::from_millis(200)).await;
+                    let (days, readout) = {
+                        let s = scene.borrow();
+                        (s.days, s.readout)
+                    };
+                    state.days.set_if_changed((days * 10.0).round() / 10.0);
+                    state.readout.set_if_changed(readout);
+                }
+            });
+            on_cleanup(move || drop(task));
+        }
+
+        move |_, _| {
+            let (dragging, hovering) = {
+                let s = scene.borrow();
+                (s.is_dragging(), s.hovered.is_some())
+            };
+            let paint_scene = scene.clone();
+            let (wheel, down, moved, up, up_out) =
+                (scene.clone(), scene.clone(), scene.clone(), scene.clone(), scene.clone());
+            div()
+                .absolute()
+                .inset_0()
+                .when(dragging, |d| d.cursor_grabbing())
+                .when(!dragging && hovering, |d| d.cursor_pointer())
+                .on_scroll(move |e: &ScrollEvent, _, _| {
+                    let delta = e.delta.pixel_delta(px(24.)).y / px(1.);
+                    wheel.borrow_mut().scroll(delta);
+                })
+                .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, _| {
+                    down.borrow_mut().mouse_down(e.position)
+                })
+                .on_mouse_move(move |e: &MouseMoveEvent, _, _| {
+                    moved.borrow_mut().mouse_move(e.position, e.pressed_button == Some(MouseButton::Left))
+                })
+                .on_mouse_up(MouseButton::Left, move |e: &MouseUpEvent, _, _| {
+                    // Release the borrow before writing the signal: the
+                    // selection watcher borrows the scene to start a flight.
+                    let picked = up.borrow_mut().mouse_up(e.position);
+                    if picked.is_some() {
+                        state.selected.set(picked);
+                    }
+                })
+                .on_mouse_up_out(MouseButton::Left, move |e: &MouseUpEvent, _, _| {
+                    up_out.borrow_mut().mouse_up(e.position);
+                })
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            let speed = state.speed.get_untracked();
+                            let selected = state.selected.get_untracked();
+                            paint_scene.borrow_mut().paint(bounds, window, cx, speed, selected);
+                        },
+                    )
+                    .size_full(),
+                )
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar: the atlas entry for the selected body
+// ---------------------------------------------------------------------------
+
+const OVERVIEW_NOTES: [&str; 3] = [
+    "The Solar System formed about 4.6 billion years ago from a collapsing cloud of gas and dust.",
+    "Sunlight takes more than four hours to reach Neptune.",
+    "At their average distance, all the planets would fit side by side between Earth and the Moon.",
+];
+
+fn sidebar() -> Component {
+    component(|| {
+        let state = expect_context::<Explorer>();
+        move |_, _| {
+            let selected = state.selected.get();
+            let note_index = state.fact.get();
+
+            let (kicker, name, kind, figures, note, notes): (
+                String,
+                String,
+                String,
+                Vec<(&str, String)>,
+                &str,
+                usize,
+            ) = match selected {
+                None => (
+                    "An orrery".into(),
+                    "The Solar System".into(),
+                    "One star, eight planets, and a great deal of empty space".into(),
+                    vec![
+                        ("Age", "4.6 billion yr".into()),
+                        ("Span", "≈ 60 AU".into()),
+                        ("Planets", "8".into()),
+                        ("Scale", "Compressed".into()),
+                    ],
+                    OVERVIEW_NOTES[note_index % OVERVIEW_NOTES.len()],
+                    OVERVIEW_NOTES.len(),
+                ),
+                Some(i) => {
+                    let b = &BODIES[i];
+                    let kicker = match (i, b.parent) {
+                        (SUN, _) => "Star".to_string(),
+                        (_, Some(p)) => format!("Satellite of {}", BODIES[p].name),
+                        _ => {
+                            let n = BODIES[..=i].iter().filter(|b| b.au.is_some()).count();
+                            format!(
+                                "Planet {} from the Sun",
+                                ["I", "II", "III", "IV", "V", "VI", "VII", "VIII"][n - 1]
+                            )
+                        }
+                    };
+                    let distance = match (b.au, b.parent) {
+                        (Some(au), _) => format!("{au} AU"),
+                        (None, Some(_)) => "384,400 km".into(),
+                        (None, None) => "—".into(),
+                    };
+                    let year = if i == SUN {
+                        "230 million yr".to_string()
+                    } else if b.period_days > 730.0 {
+                        format!("{:.1} yr", b.period_days / 365.25)
+                    } else {
+                        format!("{} d", b.period_days)
+                    };
+                    (
+                        kicker,
+                        b.name.to_string(),
+                        b.kind.to_string(),
+                        vec![
+                            ("Radius", format!("{} km", group(b.radius_km as u64))),
+                            (if b.parent.is_some() { "From Earth" } else { "From Sun" }, distance),
+                            (if i == SUN { "Galactic year" } else { "Year" }, year),
+                            ("Day", b.day.to_string()),
+                            (if i == SUN { "Family" } else { "Moons" }, b.moons.to_string()),
+                            ("Temperature", b.temperature.to_string()),
+                        ],
+                        b.trivia[note_index % b.trivia.len()],
+                        b.trivia.len(),
+                    )
+                }
+            };
+
+            let grid =
+                div().flex().flex_wrap().gap_y_5().children(figures.into_iter().map(|(label, value)| {
+                    div()
+                        .w(px(180.))
+                        .pr_4()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(caps(label.to_uppercase()))
+                        .child(div().font_family(MONO).text_size(px(14.)).line_height(px(19.)).child(value))
+                }));
+
+            let note_block = div()
+                .id("note")
+                .occlude()
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .on_click(move |_, _, _| state.fact.update(|f| *f += 1))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(caps(format!("NOTE {:02} / {:02}", note_index % notes + 1, notes)))
+                        .child(caps("NEXT →").text_color(amber())),
+                )
+                .child(div().font_family(SERIF).italic().text_size(px(21.)).line_height(px(27.)).child(note));
+
+            // Earth and the Moon link to each other.
+            let related = selected.and_then(|i| {
+                let other = match (i, BODIES[i].parent) {
+                    (_, Some(p)) => Some(p),
+                    (i, None) => BODIES.iter().position(|b| b.parent == Some(i)),
+                }?;
+                let label = if BODIES[i].parent.is_some() { "Back to" } else { "Its moon" };
+                Some(
+                    div()
+                        .id("related")
+                        .occlude()
+                        .cursor_pointer()
+                        .flex()
+                        .gap_2()
+                        .on_click(move |_, _, _| state.selected.set(Some(other)))
+                        .child(caps(label.to_uppercase()))
+                        .child(caps(format!("{} →", BODIES[other].name.to_uppercase())).text_color(amber())),
+                )
+            });
+
+            div()
+                .size_full()
+                .pl_12()
+                .pr_10()
+                .pt(px(76.))
+                .pb(px(120.))
+                .flex()
+                .flex_col()
+                .gap_6()
+                .bg(gpui::linear_gradient(
+                    90.,
+                    gpui::linear_color_stop(ink().opacity(0.88), 0.),
+                    gpui::linear_color_stop(ink().opacity(0.), 1.),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(caps(kicker.to_uppercase()).text_color(amber()))
+                        .child(div().font_family(SERIF).text_size(px(76.)).line_height(px(78.)).child(name))
+                        .child(
+                            div()
+                                .font_family(SERIF)
+                                .italic()
+                                .text_size(px(22.))
+                                .line_height(px(27.))
+                                .text_color(dim())
+                                .child(kind),
+                        ),
+                )
+                .child(div().h(px(1.)).w_full().bg(hairline()))
+                .child(grid)
+                .child(div().h(px(1.)).w_full().bg(hairline()))
+                .child(note_block)
+                .children(related)
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(px(9.5))
+                        .text_color(faint())
+                        .child("Surface maps: Solar System Scope, CC BY 4.0"),
+                )
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Clock: elapsed time and the rate of time
+// ---------------------------------------------------------------------------
+
+fn clock() -> Component {
+    component(|| {
+        let state = expect_context::<Explorer>();
+        move |_, _| {
+            let days = state.days.get();
+            let speed = state.speed.get();
+            div()
+                .size_full()
+                .pt(px(30.))
+                .pr_12()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .gap_5()
+                        .font_family(MONO)
+                        .text_size(px(13.))
+                        .child(div().flex().gap_2().child(caps("DAY")).child(group(days as u64)))
+                        .child(
+                            div().flex().gap_2().child(caps("YEAR")).child(format!("{:.2}", days / 365.25)),
+                        ),
+                )
+                .child(div().flex().gap_4().children(SPEEDS.iter().enumerate().map(|(i, (value, name))| {
+                    let value = *value;
+                    let active = speed == value;
+                    div()
+                        .id(("speed", i))
+                        .occlude()
+                        .cursor_pointer()
+                        .pb_0p5()
+                        .border_b_1()
+                        .border_color(if active { amber() } else { gpui::transparent_black() })
+                        .font_family(MONO)
+                        .text_size(px(10.5))
+                        .text_color(if active { amber() } else { dim() })
+                        .hover(|s| s.text_color(paper()))
+                        .on_click(move |_, _, _| state.speed.set(value))
+                        .child(name.to_uppercase())
+                })))
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Rail: every body at its (square-root) distance from the Sun
+// ---------------------------------------------------------------------------
+
+fn rail() -> Component {
+    component(|| {
+        let state = expect_context::<Explorer>();
+        move |_, _| {
+            let selected = state.selected.get();
+            let readout = state.readout.get();
+            let loading = !state.textures_ready.get();
+            let max = 30.07f32.sqrt();
+            // Position along the rail, 0..1.
+            let at = |au: f32| 0.035 + 0.93 * au.sqrt() / max;
+
+            let marks = BODIES.iter().enumerate().filter(|(_, b)| b.parent.is_none()).map(|(i, b)| {
+                let x = at(b.au.unwrap_or(0.0));
+                let active = selected == Some(i)
+                    || BODIES.iter().position(|m| m.parent == Some(i)).is_some_and(|m| selected == Some(m));
+                // Dot size from the real radius, log-scaled.
+                let size = (2.0 + (b.radius_km / 2000.0).ln().max(0.0) * 1.6).min(9.0);
+                let below = BODIES[..i].iter().filter(|b| b.parent.is_none()).count() % 2 == 0;
+                let label = div()
+                    .font_family(MONO)
+                    .text_size(px(10.))
+                    .text_color(if active { amber() } else { dim() })
+                    .child(b.name.to_uppercase());
+                div()
+                    .id(("rail", i))
+                    .occlude()
+                    .absolute()
+                    .left(gpui::relative(x))
+                    .top_0()
+                    .h(px(56.))
+                    .w(px(1.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| state.selected.set(Some(i)))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(28. - size / 2.))
+                            .size(px(size))
+                            .rounded_full()
+                            .bg(if active { amber() } else { paper().opacity(0.8) }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(-60.))
+                            .w(px(120.))
+                            .flex()
+                            .justify_center()
+                            .whitespace_nowrap()
+                            .when(below, |d| d.top(px(40.)))
+                            .when(!below, |d| d.top(px(2.)))
+                            .child(label),
+                    )
+            });
+
+            let ticks = [1.0f32, 5.0, 10.0, 20.0, 30.0].map(|au| {
+                div().absolute().left(gpui::relative(at(au))).top(px(25.)).w(px(1.)).h(px(6.)).bg(hairline())
+            });
+
+            let status = match (loading, readout) {
+                (true, _) => "LOADING SURFACE MAPS…".to_string(),
+                (false, Some((i, lat, lon))) => format!(
+                    "{}   {:05.2}°{}  {:06.2}°{}",
+                    BODIES[i].name.to_uppercase(),
+                    lat.abs(),
+                    if lat >= 0.0 { "N" } else { "S" },
+                    lon.abs(),
+                    if lon >= 0.0 { "E" } else { "W" },
+                ),
+                (false, None) => {
+                    "DRAG TO ORBIT · SCROLL TO ZOOM · ← → TO TRAVEL · SPACE TO PAUSE · ESC FOR OVERVIEW"
+                        .into()
+                }
+            };
+
+            div()
+                .size_full()
+                .px_12()
+                .pb_5()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .gap_2()
+                .child(div().flex().justify_end().child(caps(status).text_color(faint())))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(56.))
+                        .child(div().absolute().left_0().right_0().top(px(28.)).h(px(1.)).bg(hairline()))
+                        .children(ticks)
+                        .children(marks),
+                )
+        }
+    })
+}
+
+/// 1234567 -> "1,234,567"
+fn group(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn groups_thousands() {
+        assert_eq!(super::group(0), "0");
+        assert_eq!(super::group(1234), "1,234");
+        assert_eq!(super::group(1234567), "1,234,567");
+    }
+}

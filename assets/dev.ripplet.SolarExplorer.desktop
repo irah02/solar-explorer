@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Solar System Explorer
+GenericName=Planetarium
+Comment=Fly around a photoreal, interactive 3D Solar System
+Exec=prime-run solar-explorer
+Icon=dev.ripplet.SolarExplorer
+Terminal=false
+Categories=Education;Astronomy;
+Keywords=planets;space;earth;saturn;astronomy;
+StartupWMClass=dev.ripplet.SolarExplorer

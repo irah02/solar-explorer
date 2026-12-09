@@ -1,0 +1,3 @@
+# Untracked: build against the local ripplet checkout instead of GitHub.
+[patch."https://github.com/irah02/ripplet"]
+ripplet = { path = "../ripplet/crates/ripplet" }
