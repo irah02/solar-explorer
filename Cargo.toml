@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 # Build against a local checkout by copying .cargo/config.toml.example to .cargo/config.toml.
-ripplet = { git = "https://github.com/irah02/ripplet" }
+ripplet = "0.3"
 gpui = "0.3.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rayon = "1.10"

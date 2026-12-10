@@ -4162,8 +4162,7 @@ dependencies = [
 
 [[package]]
 name = "ripplet"
-version = "0.1.0"
-source = "git+https://github.com/irah02/ripplet#8084adfd0b64f53bf169caf8610f5dce9ee52063"
+version = "0.3.0"
 dependencies = [
  "futures",
  "gpui",
@@ -4177,8 +4176,7 @@ dependencies = [
 
 [[package]]
 name = "ripplet-reactive"
-version = "0.1.0"
-source = "git+https://github.com/irah02/ripplet#8084adfd0b64f53bf169caf8610f5dce9ee52063"
+version = "0.3.0"
 
 [[package]]
 name = "roxmltree"
