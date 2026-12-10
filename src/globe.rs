@@ -278,6 +278,45 @@ fn plan(
     Some((l, t, w, h, k, wp, hp))
 }
 
+/// Screen bounding box (left, top, right, bottom) of a sphere's outline.
+///
+/// Off the view axis a sphere projects to an ellipse stretched towards the
+/// screen edge, so a square sized from the on-axis radius clips it. This
+/// projects points of the circle where the eye's lines of sight graze the
+/// sphere instead. If part of it is behind the camera, the whole viewport.
+fn silhouette_bounds(
+    cam: &Camera,
+    center: V3,
+    radius: f32,
+    viewport: (f32, f32, f32, f32),
+) -> (f32, f32, f32, f32) {
+    const SAMPLES: usize = 64;
+    let (vl, vt, vw, vh) = viewport;
+    let whole = (vl, vt, vl + vw, vt + vh);
+    let to_eye = cam.eye - center;
+    let d2 = to_eye.dot(to_eye);
+    let r2 = radius * radius;
+    if d2 <= r2 {
+        return whole;
+    }
+    let n = to_eye * (1.0 / d2.sqrt());
+    let tangent_center = center + to_eye * (r2 / d2);
+    let tangent_radius = (r2 * (d2 - r2) / d2).sqrt();
+    let helper = if n.y.abs() < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) };
+    let u = n.cross(helper).normalize();
+    let v = n.cross(u);
+    let (mut l, mut t, mut rt, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for i in 0..SAMPLES {
+        let a = i as f32 / SAMPLES as f32 * std::f32::consts::TAU;
+        let p = tangent_center + (u * a.cos() + v * a.sin()) * tangent_radius;
+        let Some(s) = cam.project(p) else { return whole };
+        (l, t, rt, b) = (l.min(s.x), t.min(s.y), rt.max(s.x), b.max(s.y));
+    }
+    // Sampling slightly undershoots the true extremes: pad by 2% + 2px.
+    let (pad_x, pad_y) = ((rt - l) * 0.02 + 2.0, (b - t) * 0.02 + 2.0);
+    (l - pad_x, t - pad_y, rt + pad_x, b + pad_y)
+}
+
 /// Ray direction (world) through logical screen point (sx, sy).
 #[inline]
 fn ray(cam: &Camera, sx: f32, sy: f32) -> V3 {
@@ -298,18 +337,10 @@ pub fn render_globe(
     if dist <= r * 1.001 {
         return None;
     }
-    let center = cam.project(job.center)?;
+    cam.project(job.center)?;
     let halo = if job.atmosphere.is_some() { 1.07 } else { 1.0 };
-    let silhouette = cam.focal * r * halo / (dist * dist - (r * halo).powi(2)).max(1e-6).sqrt() + 2.0;
-    let (left, top, w, h, k, wp, hp) = plan(
-        center.x - silhouette,
-        center.y - silhouette,
-        center.x + silhouette,
-        center.y + silhouette,
-        viewport,
-        scale_factor,
-        budget,
-    )?;
+    let (l, t, rt, b) = silhouette_bounds(cam, job.center, r * halo, viewport);
+    let (left, top, w, h, k, wp, hp) = plan(l, t, rt, b, viewport, scale_factor, budget)?;
 
     let light = (sun - job.center).normalize();
     let frame = BodyFrame::new(job.tilt, job.spin);
@@ -446,6 +477,39 @@ pub fn render_sky(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every pixel whose ray hits the sphere must fall inside the bounds,
+    /// including spheres far off the view axis (the "boxy Sun" bug).
+    #[test]
+    fn silhouette_bounds_contain_off_axis_spheres() {
+        let viewport = (0.0, 0.0, 1200.0, 800.0);
+        let cam = Camera::orbit(v3(0.0, 0.0, 0.0), 10.0, 0.3, 0.2, 60.0, viewport);
+        for center in
+            [v3(0.0, 0.0, 0.0), cam.right * 5.0 + cam.forward * 2.0, cam.right * -4.0 + cam.up * 3.0]
+        {
+            let radius = 2.0;
+            let (l, t, r, b) = silhouette_bounds(&cam, center, radius, viewport);
+            let oc = cam.eye - center;
+            let mut hits = 0;
+            for y in (0..800).step_by(2) {
+                for x in (0..1200).step_by(2) {
+                    let d = ray(&cam, x as f32 + 0.5, y as f32 + 0.5);
+                    let bproj = oc.dot(d);
+                    let miss = (oc - d * bproj).length();
+                    if bproj < 0.0 && miss < radius {
+                        hits += 1;
+                        let (sx, sy) = (x as f32 + 0.5, y as f32 + 0.5);
+                        assert!(
+                            sx >= l && sx <= r && sy >= t && sy <= b,
+                            "({sx},{sy}) outside {:?}",
+                            (l, t, r, b)
+                        );
+                    }
+                }
+            }
+            assert!(hits > 100, "sphere at {center:?} is on screen");
+        }
+    }
 
     #[test]
     fn lat_lon_round_trips_through_tilt_and_spin() {
