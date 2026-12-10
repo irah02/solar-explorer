@@ -143,8 +143,11 @@ impl Textures {
 pub enum Shading {
     /// Emissive with limb darkening.
     Star,
-    /// Lit by the Sun.
+    /// Lit by the Sun, diffusely (Lambert): cloud decks and gas giants.
     Lit,
+    /// Airless or dusty rock: the lunar-Lambert law. `0.0` is Lambert, `1.0`
+    /// is Lommel-Seeliger (a full Moon stays bright right to its edge).
+    Rock(f32),
     /// Lit, plus night lights, clouds and ocean glint.
     Earth,
 }
@@ -161,8 +164,84 @@ pub struct GlobeJob<'a> {
     pub night: Option<&'a Texture>,
     /// Cloud texture plus its longitude drift (radians).
     pub clouds: Option<(&'a Texture, f32)>,
-    /// Atmosphere tint (0..1 RGB).
+    /// Atmosphere tint (0..1 sRGB).
     pub atmosphere: Option<[f32; 3]>,
+    /// Rings in the equatorial plane, which shadow the globe.
+    pub rings: Option<&'a RingStrip>,
+}
+
+/// Saturn's rings, in planet radii.
+pub const RING_INNER: f32 = 1.24;
+pub const RING_OUTER: f32 = 2.27;
+
+// ---------------------------------------------------------------------------
+// Colour: shading happens in linear light, then a gentle shoulder rolls off
+// highlights (the Sun, ocean glints) before encoding back to sRGB.
+// ---------------------------------------------------------------------------
+
+/// Colour lookup tables, fetched once per render and passed down, so the
+/// per-pixel path doesn't touch the lazy initialisation.
+#[derive(Clone, Copy)]
+struct Lut {
+    linear: &'static [f32],
+    encode: &'static [u8],
+}
+
+impl Lut {
+    const N_LINEAR: f32 = 1024.0;
+    const N_ENCODE: f32 = 4096.0;
+
+    fn get() -> Lut {
+        let linear = LINEAR.get_or_init(|| {
+            (0..=Self::N_LINEAR as usize).map(|i| srgb_decode(i as f32 / Self::N_LINEAR)).collect()
+        });
+        let encode = ENCODE.get_or_init(|| {
+            (0..=Self::N_ENCODE as usize)
+                .map(|i| (srgb_encode(tone(i as f32 / Self::N_ENCODE * HDR_MAX)) * 255.0 + 0.5) as u8)
+                .collect()
+        });
+        Lut { linear, encode }
+    }
+
+    /// sRGB (0..1) to linear light. Textures are sRGB.
+    #[inline]
+    fn linear(&self, c: f32) -> f32 {
+        self.linear[(c.clamp(0.0, 1.0) * Self::N_LINEAR + 0.5) as usize]
+    }
+
+    #[inline]
+    fn linear3(&self, c: [f32; 3]) -> [f32; 3] {
+        c.map(|c| self.linear(c))
+    }
+
+    /// Linear light (any brightness) to an sRGB byte, through the tone curve.
+    #[inline]
+    fn encode(&self, c: f32) -> u8 {
+        self.encode[((c * (1.0 / HDR_MAX)).clamp(0.0, 1.0) * Self::N_ENCODE + 0.5) as usize]
+    }
+}
+
+/// Brightest linear value the tone curve distinguishes.
+const HDR_MAX: f32 = 8.0;
+
+static LINEAR: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+static ENCODE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+fn srgb_decode(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn srgb_encode(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// Identity up to 0.6, then an exponential shoulder towards 1: textures
+/// keep their colours, and anything brighter than white rolls off smoothly
+/// instead of clipping.
+fn tone(x: f32) -> f32 {
+    const KNEE: f32 = 0.6;
+    if x <= KNEE { x } else { KNEE + (1.0 - KNEE) * (1.0 - (-(x - KNEE) / (1.0 - KNEE)).exp()) }
 }
 
 /// A rendered image and where it goes on screen (logical pixels).
@@ -208,6 +287,12 @@ impl BodyFrame {
         let col = |e: V3| rotate_y(e.rotate_x(-tilt), -spin);
         let (x, y, z) = (col(v3(1., 0., 0.)), col(v3(0., 1., 0.)), col(v3(0., 0., 1.)));
         BodyFrame { m: [[x.x, y.x, z.x], [x.y, y.y, z.y], [x.z, y.z, z.z]] }
+    }
+
+    /// The body's rotation axis (north) in world space.
+    #[inline]
+    fn axis(&self) -> V3 {
+        v3(self.m[1][0], self.m[1][1], self.m[1][2])
     }
 
     /// Texture coordinates (u, v) of a world-space unit normal.
@@ -344,6 +429,7 @@ pub fn render_globe(
 
     let light = (sun - job.center).normalize();
     let frame = BodyFrame::new(job.tilt, job.spin);
+    let lut = Lut::get();
     // World size of one rendered pixel at the sphere, for anti-aliasing.
     let pixel_world = dist / cam.focal / k;
     let mut bgra = vec![0u8; (wp * hp * 4) as usize];
@@ -370,7 +456,7 @@ pub fn render_globe(
                     closest.normalize()
                 };
                 let coverage = ((r - miss) / pixel_world + 0.5).clamp(0.0, 1.0);
-                (shade(job, &frame, n, d, light), coverage)
+                (shade(job, &lut, &frame, n, d, light), coverage)
             } else if let Some(atmo) = job.atmosphere {
                 // Glow just outside the limb, stronger on the day side.
                 let x = (miss - r) / (r * (halo - 1.0));
@@ -378,15 +464,15 @@ pub fn render_globe(
                     continue;
                 }
                 let lit = smoothstep(-0.35, 0.5, closest.normalize().dot(light));
-                (atmo, (1.0 - x).powi(2) * 0.55 * lit)
+                (lut.linear3(atmo), (1.0 - x).powi(2) * 0.55 * lit)
             } else {
                 continue;
             };
 
             let px = &mut row[i * 4..i * 4 + 4];
-            px[0] = (color[2].clamp(0.0, 1.0) * 255.0) as u8;
-            px[1] = (color[1].clamp(0.0, 1.0) * 255.0) as u8;
-            px[2] = (color[0].clamp(0.0, 1.0) * 255.0) as u8;
+            px[0] = lut.encode(color[2]);
+            px[1] = lut.encode(color[1]);
+            px[2] = lut.encode(color[0]);
             px[3] = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
         }
     });
@@ -395,25 +481,54 @@ pub fn render_globe(
 }
 
 #[inline]
-fn shade(job: &GlobeJob, frame: &BodyFrame, n: V3, view_dir: V3, light: V3) -> [f32; 3] {
+/// The colour of the sphere at normal `n`, in linear light.
+fn shade(job: &GlobeJob, lut: &Lut, frame: &BodyFrame, n: V3, view_dir: V3, light: V3) -> [f32; 3] {
     let (u, v) = frame.uv(n);
-    let albedo = job.surface.sample(u, v);
+    let albedo = lut.linear3(job.surface.sample(u, v));
     let mu = (-n.dot(view_dir)).max(0.0); // 1 at disc centre, 0 at the limb
 
     if job.shading == Shading::Star {
-        let limb = 0.45 + 0.65 * mu.sqrt();
-        return [albedo[0] * 1.25 * limb + 0.08, albedo[1] * 1.1 * limb + 0.03, albedo[2] * 0.85 * limb];
+        // Solar limb darkening (quadratic law), stronger in blue, so the
+        // edge is dimmer and redder. Bright enough that the core reaches
+        // the tone curve's shoulder and reads as white-hot.
+        let m = 1.0 - mu;
+        let limb = |a: f32, b: f32| (1.0 - a * m - b * m * m).max(0.0);
+        let (lr, lg, lb) = (limb(0.48, 0.20), limb(0.60, 0.16), limb(0.78, 0.10));
+        // The texture supplies only granulation (its brightness); the colour
+        // comes from the photosphere: white-hot at the centre, orange-red
+        // towards the edge as the blue fades first.
+        let granulation = 0.4 + 1.2 * (0.2126 * albedo[0] + 0.7152 * albedo[1] + 0.0722 * albedo[2]);
+        return [2.0 * lr * granulation, 1.4 * lg * granulation, 0.45 * lb * granulation];
     }
 
     let ndl = n.dot(light);
-    let lambert = ndl.max(0.0);
-    let mut color = albedo.map(|c| c * (0.02 + 1.08 * lambert));
+    let mu0 = ndl.max(0.0);
+    // Diffuse reflectance (times the cosine), per material.
+    let diffuse = match job.shading {
+        Shading::Rock(lunar) if mu0 > 0.0 => (1.0 - lunar) * mu0 + lunar * 2.0 * mu0 / (mu0 + mu + 1e-4),
+        _ => mu0,
+    };
+    // Rings shadow the globe where the line to the Sun crosses them.
+    let shadow = job.rings.map_or(1.0, |strip| ring_shadow(strip, frame, n, light));
+    let sun = 1.35 * shadow; // irradiance: a white surface facing the Sun ≈ white
+    let mut color = albedo.map(|c| c * diffuse * sun + c * 0.0015);
+
+    if job.atmosphere.is_some() && ndl > -0.14 && ndl < 0.16 {
+        // Twilight: just past the terminator, sunlight reddened by a long
+        // path through the air still reaches the ground.
+        let twilight = smoothstep(-0.14, 0.0, ndl) * (1.0 - smoothstep(0.0, 0.16, ndl));
+        color = [
+            color[0] + albedo[0] * twilight * 0.30 * shadow,
+            color[1] + albedo[1] * twilight * 0.12 * shadow,
+            color[2] + albedo[2] * twilight * 0.04 * shadow,
+        ];
+    }
 
     if job.shading == Shading::Earth {
         let day = smoothstep(-0.12, 0.22, ndl);
         let cloud = job.clouds.map_or(0.0, |(tex, drift)| tex.sample(u - drift / TAU, v)[0]);
         // Ocean glint (water is where blue clearly dominates).
-        let water = smoothstep(0.08, 0.22, albedo[2] - albedo[0].max(albedo[1]));
+        let water = smoothstep(0.02, 0.10, albedo[2] - albedo[0].max(albedo[1]));
         let reflected = light - n * (2.0 * ndl); // reflect(-L, n) negated
         let spec = reflected.dot(view_dir);
         if spec > 0.9 && water > 0.0 {
@@ -422,27 +537,58 @@ fn shade(job: &GlobeJob, frame: &BodyFrame, n: V3, view_dir: V3, light: V3) -> [
             for _ in 0..6 {
                 g *= g;
             }
-            let glint = g * 0.7 * water * (1.0 - cloud) * day;
-            color = color.map(|c| c + glint);
+            // Warm, and bright enough to bloom into the shoulder.
+            let glint = g * 2.2 * water * (1.0 - cloud) * day;
+            color = [color[0] + glint, color[1] + glint * 0.93, color[2] + glint * 0.82];
         }
-        // Clouds, lit like the surface.
-        color = mix3(color, [0.03 + 1.1 * lambert; 3], (cloud * 0.9).min(1.0));
+        // Clouds: bright, diffuse, lit like the surface (with its twilight).
+        let cloud_lit = 0.85 * mu0 * sun + 0.0015 + 0.12 * smoothstep(-0.14, 0.08, ndl) * (1.0 - mu0);
+        color = mix3(color, [cloud_lit, cloud_lit * 0.97, cloud_lit * 0.94], (cloud * 0.95).min(1.0));
         // City lights on the night side, dimmed under clouds.
         if let Some(night) = job.night {
-            let lights = night.sample(u, v);
-            let k = (1.0 - day) * (1.0 - cloud * 0.75) * 1.4;
+            let lights = lut.linear3(night.sample(u, v));
+            let k = (1.0 - day) * (1.0 - cloud * 0.8) * 1.6;
             color =
-                [color[0] + lights[0] * k, color[1] + lights[1] * k * 0.9, color[2] + lights[2] * k * 0.7];
+                [color[0] + lights[0] * k, color[1] + lights[1] * k * 0.85, color[2] + lights[2] * k * 0.6];
         }
     }
 
     if let Some(atmo) = job.atmosphere {
-        // Rayleigh-ish haze towards the limb, on the lit side.
-        let fresnel = (1.0 - mu).powi(3);
-        let lit = smoothstep(-0.25, 0.4, ndl);
-        color = mix3(color, atmo, (fresnel * 0.85 * lit).min(0.9));
+        // Scattered light towards the limb on the lit side: blue by day,
+        // warmer near the terminator.
+        let m = 1.0 - mu;
+        let fresnel = m * m * m;
+        let amount = fresnel * 0.8 * smoothstep(-0.2, 0.35, ndl) * shadow;
+        // Most of the disc gets almost none: skip the colour work there.
+        if amount > 0.002 {
+            let atmo = lut.linear3(atmo);
+            let dusk = 1.0 - smoothstep(0.0, 0.3, ndl);
+            let tint = [atmo[0] + 0.35 * dusk, atmo[1] + 0.08 * dusk, atmo[2] * (1.0 - 0.4 * dusk)];
+            color = mix3(color, tint.map(|c| c * 0.9), amount.min(0.85));
+        }
     }
     color
+}
+
+/// How much sunlight reaches the point at normal `n` through the rings:
+/// 1 is none blocked. The rings lie in the body's equatorial plane.
+fn ring_shadow(strip: &RingStrip, frame: &BodyFrame, n: V3, light: V3) -> f32 {
+    let axis = frame.axis();
+    let ld = light.dot(axis);
+    if ld.abs() < 1e-4 {
+        return 1.0; // sunlight edge-on to the rings
+    }
+    // Ray n + light·t (in planet radii) meets the ring plane at t.
+    let t = -n.dot(axis) / ld;
+    if t <= 0.0 {
+        return 1.0;
+    }
+    let hit = (n + light * t).length();
+    if !(RING_INNER..=RING_OUTER).contains(&hit) {
+        return 1.0;
+    }
+    let at = (hit - RING_INNER) / (RING_OUTER - RING_INNER);
+    1.0 - 0.9 * strip.sample(at - 0.004, at + 0.004)[3]
 }
 
 /// The Milky Way, at low resolution behind everything.
@@ -477,6 +623,47 @@ pub fn render_sky(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tone_curve_keeps_textures_and_rolls_off_highlights() {
+        for x in [0.0f32, 0.1, 0.3, 0.6] {
+            assert!((tone(x) - x).abs() < 1e-6, "identity below the knee at {x}");
+        }
+        let mut last = 0.0;
+        for i in 0..=800 {
+            let y = tone(i as f32 / 100.0);
+            assert!(y >= last && y <= 1.0, "monotonic and never past white");
+            last = y;
+        }
+        // sRGB round trip through the lookup tables.
+        // Below the shoulder (linear 0.6 ≈ byte 203) the round trip is exact.
+        let lut = Lut::get();
+        for byte in [0u8, 1, 40, 128, 200] {
+            let back = lut.encode(lut.linear(byte as f32 / 255.0));
+            assert!((back as i32 - byte as i32).abs() <= 1, "{byte} -> {back}");
+        }
+    }
+
+    #[test]
+    fn the_body_axis_is_the_tilted_north_pole() {
+        for (tilt, spin) in [(0.0f32, 0.0f32), (0.47, 1.3), (-0.4, 4.0)] {
+            let axis = BodyFrame::new(tilt, spin).axis();
+            let expected = V3::UP.rotate_x(tilt);
+            assert!((axis - expected).length() < 1e-5, "{tilt},{spin}: {axis:?} vs {expected:?}");
+        }
+    }
+
+    #[test]
+    fn rings_shadow_the_winter_hemisphere_only() {
+        let strip = RingStrip { rgba: vec![[0.8, 0.7, 0.6, 1.0]; 64] };
+        let frame = BodyFrame::new(0.0, 0.0);
+        // Sun above the ring plane, 30° up: rings shade the southern side.
+        let light = v3(30f32.to_radians().cos(), 30f32.to_radians().sin(), 0.0);
+        let south = v3(0.2, -0.6, 0.0).normalize() * 1.0;
+        let north = v3(0.2, 0.6, 0.0).normalize();
+        assert!(ring_shadow(&strip, &frame, north, light) > 0.99);
+        assert!(ring_shadow(&strip, &frame, south, light) < 0.5);
+    }
 
     /// Every pixel whose ray hits the sphere must fall inside the bounds,
     /// including spheres far off the view axis (the "boxy Sun" bug).
@@ -570,6 +757,7 @@ mod tests {
             night: Some(&t.earth_night),
             clouds: Some((&t.earth_clouds, 0.3)),
             atmosphere: Some([0.5, 0.75, 1.0]),
+            rings: None,
         };
         for (label, distance) in [("full disc ~560px", 2.6), ("filling the view", 1.3)] {
             let cam = Camera::orbit(earth, distance, 0.8, 0.3, 50.0, (0.0, 0.0, 1000.0, 840.0));
@@ -604,6 +792,7 @@ mod tests {
             night: Some(&t.earth_night),
             clouds: Some((&t.earth_clouds, 0.3)),
             atmosphere: Some([0.45, 0.7, 1.0]),
+            rings: None,
         };
         let size = 512.0;
         let cam = Camera::orbit(earth, 2.05, yaw, 0.25, 50.0, (0.0, 0.0, size, size));

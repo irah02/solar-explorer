@@ -126,7 +126,8 @@ fn main() {
 fn root() -> Component {
     component(|| {
         let state = expect_context::<Explorer>();
-        let last_speed = signal(if state.speed.get_untracked() > 0.0 { state.speed.get_untracked() } else { 10.0 });
+        let last_speed =
+            signal(if state.speed.get_untracked() > 0.0 { state.speed.get_untracked() } else { 10.0 });
         shortcut("escape", move |_, _| state.selected.set(None));
         shortcut("right", move |_, _| {
             state.selected.update(|s| *s = Some(s.map_or(0, |i| (i + 1) % BODIES.len())))

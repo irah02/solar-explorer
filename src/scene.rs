@@ -606,9 +606,13 @@ impl Scene {
             radius: display_radius(i),
             tilt,
             spin: self.spin(i),
-            shading: match i {
-                SUN => Shading::Star,
-                EARTH => Shading::Earth,
+            shading: match (i, body.name) {
+                (SUN, _) => Shading::Star,
+                (EARTH, _) => Shading::Earth,
+                // Regolith: the Moon and Mercury barely darken towards the limb.
+                (_, "Moon" | "Mercury") => Shading::Rock(0.9),
+                // Dusty, under a thin atmosphere.
+                (_, "Mars") => Shading::Rock(0.5),
                 _ => Shading::Lit,
             },
             surface: &textures.surfaces[i],
@@ -618,6 +622,7 @@ impl Scene {
                 let h = hex(c, 1.0).to_rgb();
                 [h.r, h.g, h.b]
             }),
+            rings: body.rings.then_some(&textures.ring),
         };
         let budget = if self.camera_moving() { GLOBE_BUDGET_MOVING } else { GLOBE_BUDGET };
         let cloud_drift = job.clouds.map_or(0.0, |(_, d)| d);
@@ -860,8 +865,7 @@ fn ring_geometry(
     tilt: f32,
     strip: Option<&RingStrip>,
 ) -> (Vec<RingLayer>, Vec<RingLayer>) {
-    const INNER: f32 = 1.24;
-    const OUTER: f32 = 2.27;
+    use globe::{RING_INNER as INNER, RING_OUTER as OUTER};
     // Fallback bands: C ring, B ring, Cassini division, A ring.
     const FLAT: [(f32, f32, f32, f32); 6] = [
         (1.24, 1.52, 0.30, 0.50),
