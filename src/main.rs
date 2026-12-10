@@ -25,14 +25,38 @@ use scene::Scene;
 #[derive(Clone, Copy)]
 struct Explorer {
     selected: Signal<Option<usize>>,
-    /// Simulated Earth days per real second.
+    /// Simulated Earth days per real second. Remembered between launches.
     speed: Signal<f32>,
-    fact: Signal<usize>,
+    /// The note last shown for each body (`OVERVIEW` for the overview),
+    /// remembered between launches.
+    notes: SignalMap<usize, usize>,
     /// Elapsed simulated days, sampled a few times a second for the clock.
     days: Signal<f64>,
     /// Body, latitude and longitude under the cursor.
     readout: Signal<Option<(usize, f32, f32)>>,
     textures_ready: Signal<bool>,
+    /// Why the surface maps couldn't be loaded, if they couldn't.
+    textures_error: Signal<Option<SharedString>>,
+}
+
+/// `notes` key for the overview (no body selected).
+const OVERVIEW: usize = usize::MAX;
+
+impl Explorer {
+    fn note_key(&self) -> usize {
+        self.selected.get().unwrap_or(OVERVIEW)
+    }
+
+    /// Index of the current note for the selected body (tracked).
+    fn note(&self) -> usize {
+        let key = self.note_key();
+        self.notes.with(&key, |n| n.copied().unwrap_or(0))
+    }
+
+    fn next_note(&self) {
+        let key = self.selected.get_untracked().unwrap_or(OVERVIEW);
+        self.notes.upsert(key, || 0, |n| *n += 1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -86,15 +110,14 @@ fn main() {
                 .and_then(|name| BODIES.iter().position(|b| b.name.eq_ignore_ascii_case(&name)));
             let state = Explorer {
                 selected: signal(initial),
-                speed: signal(10.0),
-                fact: signal(0),
+                speed: persisted("speed", 10.0),
+                notes: persisted_map("notes"),
                 days: signal(0.0),
                 readout: signal(None),
                 textures_ready: signal(false),
+                textures_error: signal(None),
             };
             provide_context(state);
-            // A new body starts at its first note.
-            watch(move || state.selected.get(), move |_, _| state.fact.set(0), false);
 
             root()
         });
@@ -103,7 +126,7 @@ fn main() {
 fn root() -> Component {
     component(|| {
         let state = expect_context::<Explorer>();
-        let last_speed = signal(10.0f32);
+        let last_speed = signal(if state.speed.get_untracked() > 0.0 { state.speed.get_untracked() } else { 10.0 });
         shortcut("escape", move |_, _| state.selected.set(None));
         shortcut("right", move |_, _| {
             state.selected.update(|s| *s = Some(s.map_or(0, |i| (i + 1) % BODIES.len())))
@@ -173,11 +196,16 @@ fn viewport() -> Component {
             resource(|| (), |_| async { spawn_background(async { Textures::load().map(Arc::new) }).await });
         {
             let scene = scene.clone();
-            effect(move || {
-                if let Some(t) = textures.get() {
+            effect(move || match textures.state() {
+                AsyncState::Ready(t) => {
                     scene.borrow_mut().textures = Some(t);
                     state.textures_ready.set(true);
                 }
+                AsyncState::Failed(e) => {
+                    eprintln!("solar-explorer: surface maps unavailable: {e}");
+                    state.textures_error.set(Some(e));
+                }
+                AsyncState::Loading => {}
             });
         }
         // Sample the simulation clock for the (cached) clock overlay.
@@ -261,7 +289,7 @@ fn sidebar() -> Component {
         let state = expect_context::<Explorer>();
         move |_, _| {
             let selected = state.selected.get();
-            let note_index = state.fact.get();
+            let note_index = state.note();
 
             let (kicker, name, kind, figures, note, notes): (
                 String,
@@ -336,25 +364,44 @@ fn sidebar() -> Component {
                         .flex_col()
                         .gap_1()
                         .child(caps(label.to_uppercase()))
-                        .child(div().font_family(MONO).text_size(px(14.)).line_height(px(19.)).child(value))
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(14.))
+                                .line_height(px(19.))
+                                .child(selectable_text(value).key(label)),
+                        )
                 }));
 
+            // The note can be selected and copied; only "NEXT" turns the page.
             let note_block = div()
                 .id("note")
                 .occlude()
-                .cursor_pointer()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .on_click(move |_, _, _| state.fact.update(|f| *f += 1))
                 .child(
                     div()
                         .flex()
                         .justify_between()
                         .child(caps(format!("NOTE {:02} / {:02}", note_index % notes + 1, notes)))
-                        .child(caps("NEXT →").text_color(amber())),
+                        .child(
+                            div()
+                                .id("next-note")
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| state.next_note())
+                                .tooltip(tooltip("Next note (remembered for each body)"))
+                                .child(caps("NEXT →").text_color(amber())),
+                        ),
                 )
-                .child(div().font_family(SERIF).italic().text_size(px(21.)).line_height(px(27.)).child(note));
+                .child(
+                    div()
+                        .font_family(SERIF)
+                        .italic()
+                        .text_size(px(21.))
+                        .line_height(px(27.))
+                        .child(selectable_text(note).key("note-text")),
+                );
 
             // Earth and the Moon link to each other.
             let related = selected.and_then(|i| {
@@ -431,6 +478,7 @@ fn sidebar() -> Component {
 fn clock() -> Component {
     component(|| {
         let state = expect_context::<Explorer>();
+        let jump_open = signal(false);
         move |_, _| {
             let days = state.days.get();
             let speed = state.speed.get();
@@ -451,7 +499,8 @@ fn clock() -> Component {
                         .child(div().flex().gap_2().child(caps("DAY")).child(group(days as u64)))
                         .child(
                             div().flex().gap_2().child(caps("YEAR")).child(format!("{:.2}", days / 365.25)),
-                        ),
+                        )
+                        .child(jump_menu(state, jump_open)),
                 )
                 .child(div().flex().gap_4().children(SPEEDS.iter().enumerate().map(|(i, (value, name))| {
                     let value = *value;
@@ -468,6 +517,11 @@ fn clock() -> Component {
                         .text_color(if active { amber() } else { dim() })
                         .hover(|s| s.text_color(paper()))
                         .on_click(move |_, _, _| state.speed.set(value))
+                        .tooltip(tooltip(if value == 0.0 {
+                            "Pause time (Space toggles)".to_string()
+                        } else {
+                            format!("{name} of simulated time (Space pauses)")
+                        }))
                         .child(name.to_uppercase())
                 })))
         }
@@ -506,15 +560,21 @@ fn rail() -> Component {
                     .occlude()
                     .absolute()
                     .left(gpui::relative(x))
+                    // A 24px hit area centred on the mark, not a 1px line.
+                    .ml(px(-12.))
                     .top_0()
                     .h(px(56.))
-                    .w(px(1.))
+                    .w(px(24.))
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
                     .on_click(move |_, _, _| state.selected.set(Some(i)))
+                    .tooltip(tooltip(match b.au {
+                        Some(au) if i != SUN => format!("{}: {}, {au} AU from the Sun", b.name, b.kind),
+                        _ => format!("{}: {}", b.name, b.kind),
+                    }))
                     .child(
                         div()
                             .absolute()
@@ -526,7 +586,7 @@ fn rail() -> Component {
                     .child(
                         div()
                             .absolute()
-                            .left(px(-60.))
+                            .left(px(-48.))
                             .w(px(120.))
                             .flex()
                             .justify_center()
@@ -541,7 +601,9 @@ fn rail() -> Component {
                 div().absolute().left(gpui::relative(at(au))).top(px(25.)).w(px(1.)).h(px(6.)).bg(hairline())
             });
 
+            let failed = state.textures_error.get().is_some();
             let status = match (loading, readout) {
+                (true, _) if failed => "SURFACE MAPS UNAVAILABLE · FLAT SHADING".to_string(),
                 (true, _) => "LOADING SURFACE MAPS…".to_string(),
                 (false, Some((i, lat, lon))) => format!(
                     "{}   {:05.2}°{}  {:06.2}°{}",
@@ -576,6 +638,35 @@ fn rail() -> Component {
                         .children(marks),
                 )
         }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Jump-to menu: every body, plus the overview
+// ---------------------------------------------------------------------------
+
+fn jump_menu(state: Explorer, open: Signal<bool>) -> Component {
+    let trigger = div()
+        .id("jump")
+        .occlude()
+        .cursor_pointer()
+        .flex()
+        .gap_2()
+        .on_click(move |_, _, _| open.update(|o| *o = !*o))
+        .child(caps("JUMP TO ▾").text_color(amber()));
+    menu("jump-menu", open, trigger, move || {
+        let selected = state.selected.get();
+        let mut items = vec![
+            MenuItem::new("Overview", move || state.selected.set(None))
+                .hint("Esc")
+                .disabled(selected.is_none()),
+            MenuItem::separator(),
+        ];
+        items.extend(BODIES.iter().enumerate().map(|(i, b)| {
+            let label = if b.parent.is_some() { format!("   {}", b.name) } else { b.name.to_string() };
+            MenuItem::new(label, move || state.selected.set(Some(i))).disabled(selected == Some(i))
+        }));
+        items
     })
 }
 
