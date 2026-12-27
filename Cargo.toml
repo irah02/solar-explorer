@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 # Build against a local checkout by copying .cargo/config.toml.example to .cargo/config.toml.
-ripplet = "2"
+ripplet = "2.1"
 gpui = "0.3.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rayon = "1.10"

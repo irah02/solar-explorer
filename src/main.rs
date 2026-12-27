@@ -4,6 +4,9 @@
 //!
 //! Drag to orbit the camera, scroll to zoom, click a planet to fly to it.
 
+// No console window behind the app on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod commands;
 mod data;
 mod ephemeris;

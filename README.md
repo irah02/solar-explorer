@@ -15,6 +15,16 @@ It needs Rust 1.100 or later and, on Linux, the usual GPUI dependencies (Wayland
 fontconfig, xkbcommon). To build against a local Ripplet, copy `.cargo/config.toml.example` to
 `.cargo/config.toml`.
 
+## Download
+
+Prebuilt binaries are on the [releases page](https://github.com/irah02/solar-explorer/releases):
+
+* **Windows**: `SolarSystem-windows-x86_64.zip`, then run `solar-explorer.exe`.
+* **macOS** (Apple Silicon and Intel): `SolarSystem-macos-universal.zip`. The app isn't notarized by
+  Apple, so macOS blocks it the first time. Move `SolarSystem.app` to Applications and try to open
+  it, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+* **Linux**: `SolarSystem-linux-x86_64.AppImage`: `chmod +x` it and run it.
+
 ## Using it
 
 | | |
@@ -47,7 +57,7 @@ fontconfig, xkbcommon). To build against a local Ripplet, copy `.cargo/config.to
 Directions from the Sun are real; distances are square-root compressed and sizes enlarged; true scale would make the planets
 invisible. Planet spin is capped at 0.2 days/s so surfaces stay readable at high time warp.
 
-## Install (Linux)
+## Install from source (Linux)
 
 ```sh
 cargo install --path . --locked
