@@ -118,7 +118,7 @@ impl Camera {
     }
 
     /// Camera-space coordinates (x right, y up, z forward).
-    pub fn to_view(&self, p: V3) -> V3 {
+    pub fn to_view(self, p: V3) -> V3 {
         let d = p - self.eye;
         v3(d.dot(self.right), d.dot(self.up), d.dot(self.forward))
     }

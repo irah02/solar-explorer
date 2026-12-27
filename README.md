@@ -1,7 +1,7 @@
 # Solar System
 
 A photoreal, interactive 3D orrery for the desktop, built with
-[Ripplet](../ripplet) on [GPUI](https://www.gpui.rs).
+[Ripplet](https://github.com/irah02/ripplet) on [GPUI](https://www.gpui.rs).
 
 <p><img src="docs/earth.png" width="420"> <img src="docs/saturn.png" width="420"></p>
 
@@ -11,7 +11,9 @@ cargo run --release -- --focus saturn     # start at a body
 prime-run cargo run --release              # on NVIDIA Optimus laptops
 ```
 
-Ripplet is expected next door (`../ripplet`); see `Cargo.toml`.
+It needs Rust 1.100 or later and, on Linux, the usual GPUI dependencies (Wayland or X11, Vulkan,
+fontconfig, xkbcommon). To build against a local Ripplet, copy `.cargo/config.toml.example` to
+`.cargo/config.toml`.
 
 ## Using it
 
@@ -22,10 +24,15 @@ Ripplet is expected next door (`../ripplet`); see `Cargo.toml`.
 | Click a planet, or the rail | fly there |
 | ← → | previous / next body |
 | Space | pause / resume time |
+| N | now: the sky as it is, following the clock |
+| Ctrl+Shift+P | every command, by name |
 | Esc | back to the overview |
 
 ## What's in it
 
+* **The real sky**: planets and the Moon are where they are on the date shown, from their orbital
+  elements, starting today. Tests check them against transits, oppositions and eclipses. Live time
+  turns Earth to the right hour, so day and night fall where they do outside.
 * **Photoreal planets**: per-pixel ray-traced, texture-mapped spheres rendered on all CPU cores
   (rayon) and drawn by GPUI as images, with real axial tilt and spin (Venus and Uranus rotate
   backwards, the Moon is tidally locked).
@@ -37,7 +44,7 @@ Ripplet is expected next door (`../ripplet`); see `Cargo.toml`.
 * **An atlas, not a dashboard**: serif names (Instrument Serif), monospace figures (IBM Plex Mono),
   one amber accent, and a rail placing every planet at its (square-root) distance from the Sun.
 
-Distances are square-root compressed and sizes enlarged; true scale would make the planets
+Directions from the Sun are real; distances are square-root compressed and sizes enlarged; true scale would make the planets
 invisible. Planet spin is capped at 0.2 days/s so surfaces stay readable at high time warp.
 
 ## Install (Linux)
@@ -51,9 +58,19 @@ install -Dm644 assets/dev.ripplet.SolarExplorer.desktop -t ~/.local/share/applic
 The menu entry launches through `prime-run`; remove that from `Exec=` if you don't use NVIDIA
 Optimus.
 
+## AI agents and scripts
+
+`solar-explorer --mcp` lets an agent drive the app: `view.go`, `time.set`, `time.speed`,
+`time.live` and `sky.info`. One command from a shell:
+
+```sh
+cargo run --release -- --run time.set '{"date": "2025-03-14 06:58"}'   # a total lunar eclipse
+```
+
 ## How it uses Ripplet
 
-* Signals in context for selection, time rate, notes and the clock; `shortcut` for the keys.
+* Signals in context for selection, time rate, notes and the date.
+* Each action is one command, which gives it its key, its palette entry and its MCP tool.
 * `resource` + `spawn_background` decode the textures off the UI thread.
 * `paint::FrameImages` reuses rendered planet images while their inputs are unchanged and frees
   stale GPU textures; planets render at lower resolution while the camera moves.

@@ -13,6 +13,7 @@ use gpui::{
 use ripplet::animation::{FrameClock, Spring, Tween, ease};
 
 use crate::data::{BODIES, CITIES, EARTH, SUN, display_orbit, display_radius, focus_distance};
+use crate::ephemeris;
 use crate::globe::{self, GlobeJob, Rendered, RingStrip, Shading, Textures};
 use crate::math::{Camera, Projected, V3, v3};
 
@@ -23,6 +24,8 @@ const FLIGHT_SECONDS: f32 = 1.8;
 /// Planets spin at most this many simulated days per real second, so
 /// surfaces stay readable at high time warp.
 const SPIN_CAP: f32 = 0.2;
+/// The speed that follows the real clock: one second per second.
+pub const LIVE: f32 = 1.0 / 86_400.0;
 /// Width of the app's text column over the left of the scene.
 pub const SIDEBAR_WIDTH: f32 = 460.0;
 /// Device pixels the photoreal renderer may spend per frame on one body.
@@ -141,7 +144,7 @@ struct Hit {
 
 pub struct Scene {
     clock: FrameClock,
-    /// Simulated time, in Earth days.
+    /// Simulated time, in days since J2000 (see [`crate::ephemeris`]).
     pub days: f64,
     /// Real seconds since start (for twinkle and glow).
     time: f32,
@@ -197,7 +200,7 @@ impl Scene {
         distance.set_target(OVERVIEW_DISTANCE);
         Scene {
             clock: FrameClock::new(),
-            days: 0.0,
+            days: ephemeris::now(),
             time: 0.0,
             idle: 0.0,
             yaw: Spring::with_params(1.1, 60.0, 1.0),
@@ -216,7 +219,7 @@ impl Scene {
             stars,
             reduce_motion: false,
             textures: None,
-            spin_days: 0.0,
+            spin_days: ephemeris::now(),
             images: FrameImages::new(),
             last_cam: None,
             last_positions: Vec::new(),
@@ -240,13 +243,13 @@ impl Scene {
     }
 
     fn angle(index: usize, days: f64) -> f32 {
-        let body = &BODIES[index];
-        let turns = (days / body.period_days as f64).fract() as f32;
-        body.phase + turns * TAU
+        BODIES[index].orbit.angle(days) as f32
     }
 
+    /// Tilts the axis towards ecliptic longitude 90°. That's exact for Earth,
+    /// so its seasons fall on the right dates, and 10° off for Saturn.
     fn tilt(index: usize) -> f32 {
-        BODIES[index].obliquity.to_radians()
+        -BODIES[index].obliquity.to_radians()
     }
 
     fn spin(&self, index: usize) -> f32 {
@@ -254,6 +257,8 @@ impl Scene {
         if body.parent.is_some() {
             // Tidally locked: the same face always points at the parent.
             Self::angle(index, self.days) + PI
+        } else if index == EARTH {
+            ephemeris::earth_rotation(self.spin_days) as f32
         } else {
             ((self.spin_days / body.rotation_days as f64).fract() as f32) * TAU
         }
@@ -269,6 +274,12 @@ impl Scene {
     }
 
     // ----- camera control --------------------------------------------------
+
+    /// Moves time to `days`. Earth turns to the hour of that moment, too.
+    pub fn seek(&mut self, days: f64) {
+        self.days = days;
+        self.spin_days = days;
+    }
 
     /// Flies the camera to a body (or back to the overview).
     pub fn focus(&mut self, index: Option<usize>) {
@@ -391,8 +402,13 @@ impl Scene {
     pub fn advance(&mut self, dt: f32, speed: f32) -> Vec<V3> {
         self.time += dt;
         self.idle += dt;
-        self.days += (dt * speed) as f64;
-        self.spin_days += (dt * speed.min(SPIN_CAP)) as f64;
+        if speed == LIVE {
+            // Read the clock: adding up frames would drift, and stop in sleep.
+            self.seek(ephemeris::now());
+        } else {
+            self.days += dt as f64 * speed as f64;
+            self.spin_days += dt as f64 * speed.clamp(-SPIN_CAP, SPIN_CAP) as f64;
+        }
 
         self.flight.step(dt);
         let positions = Self::positions(self.days);
@@ -617,7 +633,7 @@ impl Scene {
             },
             surface: &textures.surfaces[i],
             night: (i == EARTH).then_some(&textures.earth_night),
-            clouds: (i == EARTH).then(|| (&textures.earth_clouds, (self.spin_days * 0.9) as f32)),
+            clouds: (i == EARTH).then_some((&textures.earth_clouds, (self.spin_days * 0.9) as f32)),
             atmosphere: body.atmosphere.map(|c| {
                 let h = hex(c, 1.0).to_rgb();
                 [h.r, h.g, h.b]
@@ -709,7 +725,7 @@ impl Scene {
         index: usize,
         selected: bool,
         sun_depth: f32,
-        near: &mut Vec<(Vec<Option<(f32, f32)>>, f32, Hsla)>,
+        near: &mut Vec<OrbitLine>,
     ) {
         let body = &BODIES[index];
         let center = body.parent.map_or(V3::ZERO, |p| positions[p]);
@@ -846,7 +862,10 @@ impl Scene {
     }
 }
 
-type RingLayer = (Vec<Vec<(f32, f32)>>, Hsla);
+type Polygon = Vec<(f32, f32)>;
+/// Points (`None` breaks the line), width and colour.
+type OrbitLine = (Vec<Option<(f32, f32)>>, f32, Hsla);
+type RingLayer = (Vec<Polygon>, Hsla);
 
 /// Saturn's rings as filled quads (no gaps between bands), split into the
 /// half behind the planet and the half in front of it.
@@ -905,9 +924,9 @@ fn ring_geometry(
         let (ri, ro) = (radius * inner, radius * outer + radius * 0.004);
         // Group consecutive segments on the same side of the planet into one
         // polygon (outer arc forwards, inner arc backwards): no internal seams.
-        let (mut b, mut f): (Vec<Vec<(f32, f32)>>, Vec<Vec<(f32, f32)>>) = (Vec::new(), Vec::new());
-        let mut run: Option<(bool, Vec<(f32, f32)>, Vec<(f32, f32)>)> = None;
-        let mut flush = |run: Option<(bool, Vec<(f32, f32)>, Vec<(f32, f32)>)>| {
+        let (mut b, mut f): (Vec<Polygon>, Vec<Polygon>) = (Vec::new(), Vec::new());
+        let mut run: Option<(bool, Polygon, Polygon)> = None;
+        let mut flush = |run: Option<(bool, Polygon, Polygon)>| {
             if let Some((is_front, mut outer_pts, inner_pts)) = run
                 && outer_pts.len() >= 2
             {
@@ -992,5 +1011,85 @@ mod tests {
             let body = Scene::positions(scene.days)[index];
             assert!((scene.target - body).length() < 1e-3, "camera keeps tracking the moving body");
         }
+    }
+
+    fn at(date: &str) -> f64 {
+        ephemeris::parse(date).unwrap()
+    }
+
+    /// Degrees from `a` to `b` around the ecliptic, -180..180.
+    fn apart(a: usize, b: usize, days: f64) -> f32 {
+        let d = (Scene::angle(b, days) - Scene::angle(a, days)).to_degrees();
+        (d + 540.0).rem_euclid(360.0) - 180.0
+    }
+
+    fn body(name: &str) -> usize {
+        BODIES.iter().position(|b| b.name == name).unwrap()
+    }
+
+    /// Real events fix where two bodies were, seen from the Sun.
+    #[test]
+    fn planets_line_up_when_they_really_did() {
+        for (what, date, a, b) in [
+            ("transit of Venus", "2012-06-06 01:30", "Venus", "Earth"),
+            ("transit of Mercury", "2019-11-11 15:20", "Mercury", "Earth"),
+            ("Mars at opposition", "2003-08-28 18:00", "Mars", "Earth"),
+            ("Mars at opposition", "2025-01-16 02:30", "Mars", "Earth"),
+            ("Jupiter at opposition", "2024-12-07 21:00", "Jupiter", "Earth"),
+            ("Saturn at opposition", "2024-09-08 04:30", "Saturn", "Earth"),
+            ("Uranus at opposition", "2024-11-17 03:00", "Uranus", "Earth"),
+            ("Neptune at opposition", "2024-09-21 00:00", "Neptune", "Earth"),
+            // At a lunar eclipse the Moon is straight behind Earth.
+            ("total lunar eclipse", "2025-03-14 06:58", "Moon", "Earth"),
+            ("total lunar eclipse", "2018-07-27 20:22", "Moon", "Earth"),
+        ] {
+            let d = apart(body(a), body(b), at(date));
+            assert!(d.abs() < 2.5, "{what} {date}: {d:.2}° apart");
+        }
+    }
+
+    /// Where on Earth the Sun is overhead: (latitude, longitude) in degrees.
+    fn subsolar(date: &str) -> (f32, f32) {
+        let mut scene = Scene::new();
+        scene.seek(at(date));
+        let sun = (V3::ZERO - Scene::positions(scene.days)[EARTH]).normalize();
+        let (lat, lon) = globe::world_to_lat_lon(sun, Scene::tilt(EARTH), scene.spin(EARTH));
+        (lat.to_degrees(), lon.to_degrees())
+    }
+
+    #[test]
+    fn seasons_and_daylight_match_the_calendar() {
+        for (date, lat) in [
+            ("2025-06-21 02:42", 23.4),
+            ("2025-12-21 15:03", -23.4),
+            ("2025-03-20 09:01", 0.0),
+            ("2025-09-22 18:19", 0.0),
+        ] {
+            assert!((subsolar(date).0 - lat).abs() < 1.0, "{date}: {:?}", subsolar(date));
+        }
+        // At noon in Greenwich the Sun is over Greenwich, six hours later over
+        // the Americas (within the equation of time, up to 4°).
+        for (date, lon) in [
+            ("2025-04-15 12:00", 0.0),
+            ("2025-04-15 18:00", -90.0),
+            ("2026-09-01 06:00", 90.0),
+            ("2026-12-25 12:00", 0.0),
+        ] {
+            assert!((subsolar(date).1 - lon).abs() < 2.0, "{date}: {:?}", subsolar(date));
+        }
+    }
+
+    #[test]
+    fn live_time_follows_the_clock_and_other_speeds_leave_it() {
+        let mut scene = Scene::new();
+        scene.seek(0.0);
+        scene.advance(1.0, 10.0);
+        assert!((scene.days - 10.0).abs() < 1e-6);
+        scene.advance(1.0, 0.0);
+        assert!((scene.days - 10.0).abs() < 1e-6, "paused");
+        scene.advance(1.0, -10.0);
+        assert!(scene.days.abs() < 1e-6, "time runs backwards too");
+        scene.advance(1.0 / 60.0, LIVE);
+        assert!((scene.days - ephemeris::now()).abs() < 1e-3);
     }
 }

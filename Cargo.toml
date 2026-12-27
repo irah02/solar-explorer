@@ -3,15 +3,21 @@ name = "solar-explorer"
 description = "A photoreal, interactive 3D Solar System, built with Ripplet on GPUI"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/irah02/solar-explorer"
 publish = false
 
 [dependencies]
 # Build against a local checkout by copying .cargo/config.toml.example to .cargo/config.toml.
-ripplet = "0.3"
+ripplet = "2"
 gpui = "0.3.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rayon = "1.10"
+
+[dev-dependencies]
+ripplet = { version = "2", features = ["test-support"] }
+gpui = { version = "0.3.0", features = ["test-support"] }
 
 # GPUI and the renderer's dependencies are optimised even in debug builds,
 # and the CPU-bound renderer itself gets full optimisation.

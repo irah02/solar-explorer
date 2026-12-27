@@ -1,10 +1,12 @@
 //! Solar System Explorer, built with Ripplet on GPUI.
 //!
-//! `cargo run -p solar-explorer --release`
+//! `cargo run --release`
 //!
 //! Drag to orbit the camera, scroll to zoom, click a planet to fly to it.
 
+mod commands;
 mod data;
+mod ephemeris;
 mod globe;
 mod math;
 mod scene;
@@ -19,7 +21,7 @@ use ripplet::prelude::*;
 use data::{BODIES, SUN};
 use globe::Textures;
 use gpui::Div;
-use scene::Scene;
+use scene::{LIVE, Scene};
 
 /// App-wide state, shared through context.
 #[derive(Clone, Copy)]
@@ -30,8 +32,12 @@ struct Explorer {
     /// The note last shown for each body (`OVERVIEW` for the overview),
     /// remembered between launches.
     notes: SignalMap<usize, usize>,
-    /// Elapsed simulated days, sampled a few times a second for the clock.
+    /// The date shown, in days since J2000 to the minute: the scene's own
+    /// time, sampled a few times a second.
     days: Signal<f64>,
+    /// A date to jump to, and how many jumps there were (so that asking for
+    /// the same date twice jumps twice).
+    jump: Signal<(u64, f64)>,
     /// Body, latitude and longitude under the cursor.
     readout: Signal<Option<(usize, f32, f32)>>,
     textures_ready: Signal<bool>,
@@ -43,6 +49,28 @@ struct Explorer {
 const OVERVIEW: usize = usize::MAX;
 
 impl Explorer {
+    fn new(selected: Option<usize>) -> Explorer {
+        let now = ephemeris::now();
+        Explorer {
+            selected: signal(selected),
+            speed: persisted("speed", 10.0),
+            notes: persisted_map("notes"),
+            days: signal(now),
+            jump: signal((0, now)),
+            readout: signal(None),
+            textures_ready: signal(false),
+            textures_error: signal(None),
+        }
+    }
+
+    /// Shows the sky on a date (days since J2000).
+    fn go_to(&self, days: f64) {
+        batch(|| {
+            self.jump.update(|(n, to)| (*n, *to) = (*n + 1, days));
+            self.days.set(days);
+        });
+    }
+
     fn note_key(&self) -> usize {
         self.selected.get().unwrap_or(OVERVIEW)
     }
@@ -91,13 +119,14 @@ fn caps(text: impl Into<SharedString>) -> Div {
     div().font_family(MONO).text_size(px(10.5)).text_color(dim()).child(text.into())
 }
 
-const SPEEDS: [(f32, &str); 5] =
-    [(0.0, "Pause"), (1.0, "1 d/s"), (10.0, "10 d/s"), (60.0, "2 mo/s"), (365.0, "1 yr/s")];
+const SPEEDS: [(f32, &str); 6] =
+    [(0.0, "Pause"), (LIVE, "Live"), (1.0, "1 d/s"), (10.0, "10 d/s"), (60.0, "2 mo/s"), (365.0, "1 yr/s")];
 
 fn main() {
     App::new("Solar System")
         .app_id("dev.ripplet.SolarExplorer")
         .size(1360., 840.)
+        .automation(true)
         .font(include_bytes!("../assets/fonts/InstrumentSerif-Regular.ttf"))
         .font(include_bytes!("../assets/fonts/InstrumentSerif-Italic.ttf"))
         .font(include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"))
@@ -107,45 +136,15 @@ fn main() {
             let initial = std::env::args()
                 .skip_while(|a| a != "--focus")
                 .nth(1)
-                .and_then(|name| BODIES.iter().position(|b| b.name.eq_ignore_ascii_case(&name)));
-            let state = Explorer {
-                selected: signal(initial),
-                speed: persisted("speed", 10.0),
-                notes: persisted_map("notes"),
-                days: signal(0.0),
-                readout: signal(None),
-                textures_ready: signal(false),
-                textures_error: signal(None),
-            };
-            provide_context(state);
-
-            root()
+                .and_then(|name| commands::find_body(&name));
+            app(Explorer::new(initial))
         });
 }
 
-fn root() -> Component {
-    component(|| {
-        let state = expect_context::<Explorer>();
-        let last_speed =
-            signal(if state.speed.get_untracked() > 0.0 { state.speed.get_untracked() } else { 10.0 });
-        shortcut("escape", move |_, _| state.selected.set(None));
-        shortcut("right", move |_, _| {
-            state.selected.update(|s| *s = Some(s.map_or(0, |i| (i + 1) % BODIES.len())))
-        });
-        shortcut("left", move |_, _| {
-            state
-                .selected
-                .update(|s| *s = Some(s.map_or(BODIES.len() - 1, |i| (i + BODIES.len() - 1) % BODIES.len())))
-        });
-        shortcut("space", move |_, _| {
-            let speed = state.speed.get_untracked();
-            if speed > 0.0 {
-                last_speed.set(speed);
-                state.speed.set(0.0);
-            } else {
-                state.speed.set(last_speed.get_untracked());
-            }
-        });
+fn app(state: Explorer) -> Component {
+    component(move || {
+        provide_context(state);
+        commands::register(state);
         move |_, _| {
             div()
                 .size_full()
@@ -174,6 +173,7 @@ fn root() -> Component {
                         StyleRefinement::default().absolute().left_0().right_0().bottom_0().h(px(112.)),
                     ),
                 )
+                .child(command_palette())
         }
     })
 }
@@ -190,6 +190,10 @@ fn viewport() -> Component {
         {
             let scene = scene.clone();
             watch(move || state.selected.get(), move |selected, _| scene.borrow_mut().focus(*selected), true);
+        }
+        {
+            let scene = scene.clone();
+            watch(move || state.jump.get(), move |(_, days), _| scene.borrow_mut().seek(*days), true);
         }
         // Decode the 2k textures off the UI thread, then switch from flat
         // shading to photoreal.
@@ -219,8 +223,8 @@ fn viewport() -> Component {
                         let s = scene.borrow();
                         (s.days, s.readout)
                     };
-                    state.days.set_if_changed((days * 10.0).round() / 10.0);
-                    state.readout.set_if_changed(readout);
+                    state.days.set((days * 1440.0).floor() / 1440.0);
+                    state.readout.set(readout);
                 }
             });
             on_cleanup(move || drop(task));
@@ -333,10 +337,10 @@ fn sidebar() -> Component {
                     };
                     let year = if i == SUN {
                         "230 million yr".to_string()
-                    } else if b.period_days > 730.0 {
-                        format!("{:.1} yr", b.period_days / 365.25)
+                    } else if b.orbit.period > 730.0 {
+                        format!("{:.1} yr", b.orbit.period / 365.25)
                     } else {
-                        format!("{} d", b.period_days)
+                        format!("{:.2} d", b.orbit.period)
                     };
                     (
                         kicker,
@@ -435,7 +439,7 @@ fn sidebar() -> Component {
                 .gap_6()
                 .bg(gpui::linear_gradient(
                     90.,
-                    gpui::linear_color_stop(ink().opacity(0.88), 0.),
+                    gpui::linear_color_stop(ink().opacity(0.9), 0.55),
                     gpui::linear_color_stop(ink().opacity(0.), 1.),
                 ))
                 .child(
@@ -494,12 +498,17 @@ fn clock() -> Component {
                 .child(
                     div()
                         .flex()
+                        .items_center()
                         .gap_5()
                         .font_family(MONO)
                         .text_size(px(13.))
-                        .child(div().flex().gap_2().child(caps("DAY")).child(group(days as u64)))
+                        // The hour means something only while you can follow it.
+                        .when(speed.abs() < 0.5, |d| d.child(caps(ephemeris::time(days))))
                         .child(
-                            div().flex().gap_2().child(caps("YEAR")).child(format!("{:.2}", days / 365.25)),
+                            div()
+                                .id("date")
+                                .tooltip(tooltip("The planets are where they really are on this date"))
+                                .child(ephemeris::date(days).to_uppercase()),
                         )
                         .child(jump_menu(state, jump_open)),
                 )
@@ -508,6 +517,7 @@ fn clock() -> Component {
                     let active = speed == value;
                     div()
                         .id(("speed", i))
+                        .debug_selector(move || format!("speed-{i}"))
                         .occlude()
                         .cursor_pointer()
                         .pb_0p5()
@@ -520,6 +530,8 @@ fn clock() -> Component {
                         .on_click(move |_, _, _| state.speed.set(value))
                         .tooltip(tooltip(if value == 0.0 {
                             "Pause time (Space toggles)".to_string()
+                        } else if value == LIVE {
+                            "The sky right now, following the clock (N)".to_string()
                         } else {
                             format!("{name} of simulated time (Space pauses)")
                         }))
@@ -615,8 +627,10 @@ fn rail() -> Component {
                     if lon >= 0.0 { "E" } else { "W" },
                 ),
                 (false, None) => {
-                    "DRAG TO ORBIT · SCROLL TO ZOOM · ← → TO TRAVEL · SPACE TO PAUSE · ESC FOR OVERVIEW"
-                        .into()
+                    format!(
+                        "DRAG TO ORBIT · SCROLL TO ZOOM · ← → TO TRAVEL · N FOR NOW · {} FOR MORE",
+                        command::format_keys("mod-shift-p").to_uppercase()
+                    )
                 }
             };
 
@@ -691,5 +705,63 @@ mod tests {
         assert_eq!(super::group(0), "0");
         assert_eq!(super::group(1234), "1,234");
         assert_eq!(super::group(1234567), "1,234,567");
+    }
+
+    use super::*;
+    use ripplet::testing::{click, mount_app, press};
+
+    /// Lets the 200 ms sampler and pending work run. (`settle` would wait
+    /// for ever: the scene asks for a new frame on every frame.)
+    fn tick(cx: &mut gpui::VisualTestContext) {
+        cx.executor().advance_clock(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+    }
+
+    fn info() -> command::Value {
+        command::run("sky.info", Args::new()).unwrap()
+    }
+
+    #[gpui::test]
+    fn keys_and_buttons_drive_the_app(cx: &mut gpui::TestAppContext) {
+        let state = Explorer::new(None);
+        let cx = mount_app(cx, move || app(state));
+        press(cx, "right");
+        assert_eq!(state.selected.get_untracked(), Some(SUN));
+        press(cx, "left");
+        assert_eq!(state.selected.get_untracked(), Some(BODIES.len() - 1), "wraps around");
+        press(cx, "escape");
+        assert_eq!(state.selected.get_untracked(), None);
+        press(cx, "space");
+        assert_eq!(state.speed.get_untracked(), 0.0);
+        press(cx, "space");
+        assert_eq!(state.speed.get_untracked(), 10.0, "resumes at the speed it had");
+        click(cx, "speed-1");
+        assert_eq!(state.speed.get_untracked(), LIVE);
+        // The palette lists every body, and Escape closes it without flying off.
+        command::run("view.go", Args::new().with("body", "saturn")).unwrap();
+        press(cx, "ctrl-shift-p");
+        press(cx, "escape");
+        assert_eq!(info()["body"], "Saturn");
+        assert!(command::commands().iter().any(|c| c.label == "Go to the Moon"));
+    }
+
+    #[gpui::test]
+    fn dates_can_be_set_and_live_returns_to_now(cx: &mut gpui::TestAppContext) {
+        let state = Explorer::new(None);
+        let cx = mount_app(cx, move || app(state));
+        command::run("time.live", Args::new()).unwrap();
+        let set = |date: &str| command::run("time.set", Args::new().with("date", date));
+        // Twice: the second jump has the same date, and must still jump.
+        for _ in 0..2 {
+            set("2025-03-14 06:58").unwrap();
+            tick(cx);
+            assert_eq!(info()["date"], "2025-03-14T06:58Z", "live time stopped, so it stays");
+            command::run("time.live", Args::new()).unwrap();
+            tick(cx);
+            assert!((state.days.get_untracked() - ephemeris::now()).abs() < 0.01, "{}", info()["date"]);
+        }
+        assert!(set("yesterday").unwrap_err().contains("2025-03-14"), "says how to write a date");
+        assert!(command::run("view.go", Args::new().with("body", "Pluto")).unwrap_err().contains("Neptune"));
+        assert!(command::run("time.speed", Args::new().with("days_per_second", 1e9)).is_err());
     }
 }
