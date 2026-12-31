@@ -2,6 +2,11 @@
 
 Each release's section here is what its release page shows.
 
+## Unreleased
+
+- The Linux menu entry starts on every computer. It needed `prime-run`.
+- Built on Ripplet 3.0.
+
 ## 0.1.0
 
 First release of Solar System, with prebuilt downloads for Windows, macOS and Linux.

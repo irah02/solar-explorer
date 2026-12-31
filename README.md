@@ -8,7 +8,6 @@ A photoreal, interactive 3D orrery for the desktop, built with
 ```sh
 cargo run --release
 cargo run --release -- --focus saturn     # start at a body
-prime-run cargo run --release              # on NVIDIA Optimus laptops
 ```
 
 It needs Rust 1.100 or later and, on Linux, the usual GPUI dependencies (Wayland or X11, Vulkan,
@@ -65,8 +64,8 @@ install -Dm644 assets/icon.png ~/.local/share/icons/hicolor/256x256/apps/dev.rip
 install -Dm644 assets/dev.ripplet.SolarExplorer.desktop -t ~/.local/share/applications/
 ```
 
-The menu entry launches through `prime-run`; remove that from `Exec=` if you don't use NVIDIA
-Optimus.
+If the computer has two graphics chips and the slower one is used, start the app with
+`DRI_PRIME=1` or, with NVIDIA's driver, `prime-run`.
 
 ## AI agents and scripts
 
