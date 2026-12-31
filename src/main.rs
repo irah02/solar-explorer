@@ -213,7 +213,7 @@ fn viewport() -> Component {
                     eprintln!("solar-explorer: surface maps unavailable: {e}");
                     state.textures_error.set(Some(e));
                 }
-                AsyncState::Loading => {}
+                _ => {}
             });
         }
         // Sample the simulation clock for the (cached) clock overlay.
